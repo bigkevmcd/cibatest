@@ -11,5 +11,6 @@
 // a token, and a [Poll] prints its tokens redacted.
 //
 // This is a module of its own (github.com/bigkevmcd/cibatest/ciba) with no requirements. The package uses the standard library only and knows nothing of any particular provider: give a [Client]
-// the endpoints, or fill them from the provider's discovery document with [Discover].
+// the endpoints, or fill them from the provider's discovery document with [Discover] (the issuer) or [DiscoverURL]
+// (the full URL of the document).
 package ciba

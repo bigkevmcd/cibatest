@@ -48,19 +48,22 @@ func NewHTTPEnv(rawURL string, insecure bool) (*HTTPEnv, error) {
 	if rawURL == "" || err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" {
 		return nil, fmt.Errorf("%q is not a URL like https://rancher.example.com", rawURL)
 	}
+	return &HTTPEnv{base: strings.TrimRight(u.String(), "/"), client: NewHTTPClient(insecure)}, nil
+}
+
+// NewHTTPClient is the HTTP client the tool uses for everything: a 30 second timeout and no following of
+// redirects, since the credentials are not for wherever one leads. With insecure the certificate of the
+// server is not checked.
+func NewHTTPClient(insecure bool) *http.Client {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	if insecure {
-		transport.TLSClientConfig = &tls.Config{InsecureSkipVerify: true} // #nosec G402 -- asked for, for test clusters
+		transport.TLSClientConfig = &tls.Config{InsecureSkipVerify: true} // #nosec G402 -- asked for, for test servers
 	}
-	return &HTTPEnv{
-		base: strings.TrimRight(u.String(), "/"),
-		client: &http.Client{
-			Timeout:   30 * time.Second,
-			Transport: transport,
-			// Never follow a redirect: the credentials are not for wherever it leads.
-			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
-		},
-	}, nil
+	return &http.Client{
+		Timeout:       30 * time.Second,
+		Transport:     transport,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
 }
 
 // Do makes the request.

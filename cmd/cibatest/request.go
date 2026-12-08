@@ -24,6 +24,13 @@ const (
 // are the ones the OIDC client configures under spec.backchannel.scopes.
 const exampleScopes = "read-pods"
 
+// The pace of polling, which the headless command shares: the interval when the server gives none, and what
+// slow_down adds (RFC 8628).
+const (
+	defaultInterval = 5 * time.Second
+	slowDownStep    = 5 * time.Second
+)
+
 // fieldHelp says what each field is for. It is shown under the form for the field selected.
 var fieldHelp = [numFields][]string{
 	fieldClientID: {
@@ -46,6 +53,30 @@ var fieldHelp = [numFields][]string{
 	},
 	fieldMessage: {
 		"Optional. Shown to the approver so they can tell what this request is for, e.g. \"List clusters for the demo\".",
+	},
+}
+
+// providerFieldHelp is the same for generic mode, written for Keycloak.
+var providerFieldHelp = [numFields][]string{
+	fieldClientID: {
+		"The client ID in the provider's realm (CIBA_CLIENT_ID or --client-id). It must be a confidential client with the",
+		"CIBA grant enabled; a public client is refused.",
+	},
+	fieldSecret: {
+		"The client's secret. It authenticates the client to the provider; it is not a user credential.",
+		"Set it with CIBA_CLIENT_SECRET or --client-secret-file.",
+	},
+	fieldHint: {
+		"Who is asked to approve: for Keycloak a username or an email of an enabled user. An unknown or disabled user",
+		"is refused at once with invalid_request: invalid_user.",
+	},
+	fieldScopes: {
+		"Space separated scopes. Include openid: without it Keycloak issues no id_token, and the CIBA specification",
+		"requires it. Other scopes must be ones the client may ask for.",
+	},
+	fieldMessage: {
+		"Optional, shown to the approver. Keycloak accepts only 1 to 50 characters of a-z A-Z 0-9 - . _ + / ! ? #: no spaces.",
+		"This is not checked here: Keycloak's invalid_binding_message error is shown if it refuses.",
 	},
 }
 
@@ -73,7 +104,10 @@ type item struct {
 
 	token    string
 	tokenTTL time.Duration
-	issuedAt time.Time
+	// What else came with the token, in generic mode: only whether the others were issued, never them.
+	tokenType, scopeGot string
+	idToken, refresh    bool
+	issuedAt            time.Time
 
 	querying    bool // asking for the clusters with the issued token
 	clusters    []rancher.Cluster
@@ -86,6 +120,7 @@ func (it *item) id() string { return fmt.Sprintf("request-%d", it.seq) }
 // requestTab makes backchannel requests and follows them. Each is polled at the interval Rancher asks.
 // Once approved, the agent token it is given is used, alone, to list the clusters.
 type requestTab struct {
+	cfg config
 	env rancher.Env
 	now func() time.Time
 
@@ -101,13 +136,27 @@ type requestTab struct {
 }
 
 func newRequestTab(c config) *requestTab {
-	t := &requestTab{env: c.Env, now: c.Now, form: true}
+	t := &requestTab{cfg: c, env: c.Env, now: c.Now, form: true}
 	t.fields[fieldClientID], t.fields[fieldSecret], t.fields[fieldHint] = c.Client.ID, c.Client.Secret, c.LoginHint
-	t.fields[fieldScopes] = exampleScopes
-	if c.Scopes != "" {
-		t.fields[fieldScopes] = c.Scopes
-	}
+	t.fields[fieldScopes] = c.scopesOrDefault()
 	return t
+}
+
+// who is what is asking about, in the words of the screen.
+func (t *requestTab) who() string {
+	if t.cfg.generic() {
+		return "the provider"
+	}
+	return "Rancher"
+}
+
+// text is server text as shown: as received for Rancher, as it always was, and with anything which is not
+// printable replaced for a provider, which may be any server.
+func (t *requestTab) text(s string) string {
+	if t.cfg.generic() {
+		return clean(s)
+	}
+	return s
 }
 
 func (t *requestTab) Title() string {
@@ -242,9 +291,9 @@ func (t *requestTab) submit() tea.Cmd {
 		hint: f[fieldHint], scope: strings.Join(strings.Fields(f[fieldScopes]), " "), state: stateSending}
 	t.items = append(t.items, it)
 	t.cur, t.form, t.formErr = len(t.items)-1, false, ""
-	env, client, hint, scope, message := t.env, it.client, it.hint, it.scope, f[fieldMessage]
+	client, hint, scope, message := t.cfg.cibaClient(it.client), it.hint, it.scope, f[fieldMessage]
 	return func() tea.Msg {
-		auth, err := client.CIBA(env).Authorize(context.Background(), ciba.AuthorizeParams{LoginHint: hint, Scope: scope, BindingMessage: message})
+		auth, err := client.Authorize(context.Background(), ciba.AuthorizeParams{LoginHint: hint, Scope: scope, BindingMessage: message})
 		return authMsg{it.seq, auth, err}
 	}
 }
@@ -255,6 +304,10 @@ func (t *requestTab) authorized(msg authMsg) tea.Cmd {
 		return nil
 	}
 	if msg.err != nil {
+		if t.cfg.generic() {
+			it.state, it.err = ciba.Failed, "the provider refused the request: "+providerError(msg.err)
+			return nil
+		}
 		it.state, it.err = ciba.Failed, "Rancher refused the request: "+msg.err.Error()
 		return nil
 	}
@@ -264,7 +317,7 @@ func (t *requestTab) authorized(msg authMsg) tea.Cmd {
 	}
 	it.interval = time.Duration(msg.auth.Interval) * time.Second
 	if it.interval <= 0 {
-		it.interval = 5 * time.Second
+		it.interval = defaultInterval
 	}
 	it.nextPoll = t.now().Add(it.interval)
 	return nil
@@ -275,16 +328,16 @@ func (t *requestTab) poll() tea.Cmd {
 	var cmds []tea.Cmd
 	for _, it := range t.items {
 		if it.state == ciba.Pending && !it.polling && t.gaveUp(it) {
-			it.state, it.noAnswer, it.err = ciba.Expired, true, noAnswerText
+			it.state, it.noAnswer, it.err = ciba.Expired, true, "no answer from "+t.who()+" after it expired"
 			continue
 		}
 		if it.state != ciba.Pending || it.polling || t.now().Before(it.nextPoll) {
 			continue
 		}
 		it.polling = true
-		env, client, id, seq := t.env, it.client, it.authReqID, it.seq
+		client, id, seq := t.cfg.cibaClient(it.client), it.authReqID, it.seq
 		cmds = append(cmds, func() tea.Msg {
-			p, err := client.CIBA(env).PollToken(context.Background(), id)
+			p, err := client.PollToken(context.Background(), id)
 			return pollMsg{seq, p, err}
 		})
 	}
@@ -293,8 +346,6 @@ func (t *requestTab) poll() tea.Cmd {
 
 // answerGrace is how long past its expiry a request is still polled, for Rancher to say expired_token.
 const answerGrace = 30 * time.Second
-
-const noAnswerText = "no answer from Rancher after it expired"
 
 // gaveUp is whether the request is so far past its expiry that Rancher is not going to say anything.
 func (t *requestTab) gaveUp(it *item) bool {
@@ -309,7 +360,7 @@ func (t *requestTab) polled(msg pollMsg) tea.Cmd {
 	it.polling = false
 	now := t.now()
 	if msg.err != nil { // not a decision: ask again
-		it.err = "poll failed, will try again: " + msg.err.Error()
+		it.err = "poll failed, will try again: " + t.text(msg.err.Error())
 		it.nextPoll = now.Add(it.interval)
 		return nil
 	}
@@ -318,11 +369,15 @@ func (t *requestTab) polled(msg pollMsg) tea.Cmd {
 	case ciba.Pending:
 		it.nextPoll = now.Add(it.interval)
 	case ciba.SlowDown: // Rancher asks for polls further apart: RFC 8628 adds 5 seconds
-		it.interval += 5 * time.Second
+		it.interval += slowDownStep
 		it.nextPoll = now.Add(it.interval)
 	case ciba.Approved:
 		it.state, it.token, it.issuedAt = ciba.Approved, p.Token, now
 		it.tokenTTL = time.Duration(p.ExpiresIn) * time.Second
+		if t.cfg.generic() { // there is no Rancher API to ask: the token is the whole result
+			it.tokenType, it.scopeGot, it.idToken, it.refresh = p.TokenType, p.Scope, p.IDToken != "", p.RefreshToken != ""
+			return nil
+		}
 		it.querying = true
 		env, token, seq := t.env, p.Token, it.seq
 		// Only the token the request was given is used from here on, as an agent would.
@@ -333,7 +388,10 @@ func (t *requestTab) polled(msg pollMsg) tea.Cmd {
 	case ciba.Denied, ciba.Expired:
 		it.state = p.State
 	default:
-		it.state, it.err = ciba.Failed, p.Detail
+		it.state, it.err = ciba.Failed, t.text(p.Detail)
+		if t.cfg.generic() && p.Err != nil {
+			it.err = providerError(p.Err)
+		}
 	}
 	return nil
 }
@@ -362,7 +420,11 @@ func (t *requestTab) View(width int) string {
 }
 
 func (t *requestTab) viewForm(line func(string, ...any)) {
-	line("New request: POST /oidc/bc-authorize, then poll /oidc/token")
+	if t.cfg.generic() {
+		line("New request: POST %s, then poll %s", t.cfg.Provider.Endpoints.BackchannelAuthenticationEndpoint, t.cfg.Provider.Endpoints.TokenEndpoint)
+	} else {
+		line("New request: POST /oidc/bc-authorize, then poll /oidc/token")
+	}
 	line("")
 	for i, label := range fieldLabels {
 		value := t.fields[i]
@@ -379,7 +441,11 @@ func (t *requestTab) viewForm(line func(string, ...any)) {
 		line("%s%-16s %s%s", mark, label, value, cursor)
 	}
 	line("")
-	for _, h := range fieldHelp[t.sel] {
+	help := fieldHelp
+	if t.cfg.generic() {
+		help = providerFieldHelp
+	}
+	for _, h := range help[t.sel] {
 		line("\x1b[2m%s\x1b[0m", h)
 	}
 	line("")
@@ -395,11 +461,13 @@ func (t *requestTab) progress(it *item, now time.Time) string {
 			return fmt.Sprintf("no expiry given, next poll in %s", left(now, it.nextPoll))
 		}
 		if now.After(it.expiresAt) {
-			return "past its expiry; waiting for Rancher to say"
+			return "past its expiry; waiting for " + t.who() + " to say"
 		}
 		return fmt.Sprintf("expires in %s, next poll in %s", left(now, it.expiresAt), left(now, it.nextPoll))
 	case ciba.Approved:
 		switch {
+		case t.cfg.generic():
+			return "token issued"
 		case it.querying:
 			return "listing clusters…"
 		case it.clustersErr != nil:
@@ -429,10 +497,15 @@ func (t *requestTab) viewDetail(it *item, now time.Time, line func(string, ...an
 			line("  \x1b[33m%s\x1b[0m", it.err)
 		}
 	case ciba.Failed:
-		line("  \x1b[31mfailed: %s\x1b[0m", it.err)
+		line("  \x1b[31mfailed: %s\x1b[0m", t.text(it.err))
 	case ciba.Approved:
 		line("  approved: agent token, expires in %s (at %s)", left(now, it.issuedAt.Add(it.tokenTTL)), it.issuedAt.Add(it.tokenTTL).Format("15:04:05"))
 		line("  token    %s", firstChars(it.token, tokenShown))
+		if t.cfg.generic() {
+			line("  type     %s, scope %q", clean(it.tokenType), clean(it.scopeGot))
+			line("  id_token %s, refresh_token %s (never shown)", yesNo(it.idToken), yesNo(it.refresh))
+			break
+		}
 		t.viewClusters(it, line)
 	}
 	if it.err != "" && it.state == ciba.Pending {
@@ -468,4 +541,11 @@ func firstChars(s string, n int) string {
 		return s
 	}
 	return string(r[:n]) + "…"
+}
+
+func yesNo(b bool) string {
+	if b {
+		return "yes"
+	}
+	return "no"
 }

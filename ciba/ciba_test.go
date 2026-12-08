@@ -80,6 +80,15 @@ func TestAuthorizeSendsTheRequest(t *testing.T) {
 	if _, ok := s.authForm["binding_message"]; ok {
 		t.Errorf("an empty binding message was sent: %v", s.authForm)
 	}
+	if _, ok := s.authForm["requested_expiry"]; ok {
+		t.Errorf("a requested_expiry of 0 was sent: %v", s.authForm)
+	}
+	if _, err := s.client().Authorize(bg, ciba.AuthorizeParams{LoginHint: "admin", Scope: "x", RequestedExpiry: 90}); err != nil {
+		t.Fatal(err)
+	}
+	if s.authForm.Get("requested_expiry") != "90" {
+		t.Errorf("form = %v", s.authForm)
+	}
 }
 
 func TestAuthorizeErrors(t *testing.T) {
@@ -314,5 +323,26 @@ func TestDiscover(t *testing.T) {
 	}
 	if _, err := ciba.Discover(bg, srv.Client(), "http://127.0.0.1:1"); err == nil {
 		t.Error("unreachable issuer")
+	}
+}
+
+// DiscoverURL takes the document's own URL, wherever it is, and returns the endpoints as advertised, even
+// on another host; the document's issuer is not compared to anything.
+func TestDiscoverURLUsesTheURLAndTheAdvertisedEndpoints(t *testing.T) {
+	var path, query string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		path, query = r.URL.Path, r.URL.RawQuery
+		_, _ = io.WriteString(w, `{"issuer":"https://unrelated.example","token_endpoint":"https://other-host/token","backchannel_authentication_endpoint":"https://other-host/bc"}`)
+	}))
+	defer srv.Close()
+	got, err := ciba.DiscoverURL(bg, srv.Client(), srv.URL+"/custom/doc.json?x=1")
+	if err != nil || got.BackchannelAuthenticationEndpoint != "https://other-host/bc" || got.TokenEndpoint != "https://other-host/token" {
+		t.Errorf("endpoints = %+v, %v", got, err)
+	}
+	if path != "/custom/doc.json" || query != "x=1" {
+		t.Errorf("requested %s?%s", path, query)
+	}
+	if _, err := ciba.DiscoverURL(bg, srv.Client(), "http://127.0.0.1:1/x"); err == nil {
+		t.Error("unreachable document")
 	}
 }

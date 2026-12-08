@@ -14,7 +14,8 @@ import (
 // config is what the tabs start from.
 type config struct {
 	Env       rancher.Env
-	Token     string // the user's login token, for the Pending tab only
+	Provider  *provider // generic mode: an OpenID provider instead of Rancher, which has no Env then
+	Token     string    // the user's login token, for the Pending tab only
 	Now       func() time.Time
 	Client    rancher.Client // prefills the Request tab
 	LoginHint string
@@ -77,6 +78,7 @@ type (
 
 type app struct {
 	token         string // the Rancher login token, shown redacted
+	status        string // what the status line says instead of the token, in generic mode
 	warnings      []string
 	tabs          []tab
 	active        int
@@ -88,14 +90,26 @@ func newApp(c config) *app {
 		c.Now = time.Now
 	}
 	req := newRequestTab(c)
+	if c.generic() { // there is no Rancher API to call: the Request and Discovery tabs are all that make sense
+		return &app{status: "OpenID provider: " + c.Provider.DiscoveryURL, warnings: c.warnings(), tabs: []tab{req, newDiscoveryTab(c)}}
+	}
 	return &app{token: c.Token, warnings: c.warnings(), tabs: []tab{req, newPendingTab(c), newClientsTab(c), newDiscoveryTab(c),
 		newTokensTab(c, func() string { return strings.TrimSpace(req.fields[fieldHint]) })}}
 }
 
+// refresher is a tab which loads something from the server.
+type refresher interface{ refresh() tea.Cmd }
+
 func tick() tea.Cmd { return tea.Tick(time.Second, func(t time.Time) tea.Msg { return tickMsg(t) }) }
 
 func (a *app) Init() tea.Cmd {
-	return tea.Batch(a.tabs[1].(*pendingTab).refresh(), a.tabs[2].(*clientsTab).refresh(), a.tabs[3].(*discoveryTab).refresh(), a.tabs[4].(*tokensTab).refresh(), tick())
+	cmds := []tea.Cmd{tick()}
+	for _, t := range a.tabs {
+		if r, ok := t.(refresher); ok {
+			cmds = append(cmds, r.refresh())
+		}
+	}
+	return tea.Batch(cmds...)
 }
 
 func (a *app) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
@@ -149,7 +163,7 @@ func (a *app) View() tea.View {
 		}
 		bar = append(bar, title)
 	}
-	help := "tab/shift-tab or 1-5 switch tab · q quit"
+	help := fmt.Sprintf("tab/shift-tab or 1-%d switch tab · q quit", len(a.tabs))
 	if a.tabs[a.active].Capturing() {
 		help = "ctrl+c quit"
 	}
@@ -161,7 +175,11 @@ func (a *app) View() tea.View {
 
 // statusLine is the redacted token, dimmed, and after it the warnings, in bold red.
 func (a *app) statusLine() string {
-	line := "\x1b[2m" + tokenLine(a.token) + "\x1b[0m"
+	text := a.status
+	if text == "" {
+		text = tokenLine(a.token)
+	}
+	line := "\x1b[2m" + text + "\x1b[0m"
 	for _, w := range a.warnings {
 		line += "  \x1b[1;31m" + w + "\x1b[0m"
 	}

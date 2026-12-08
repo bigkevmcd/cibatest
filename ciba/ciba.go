@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 )
@@ -43,6 +44,9 @@ type AuthorizeParams struct {
 	LoginHint      string // who is to be asked: its meaning belongs to the server
 	Scope          string // space separated; CIBA requires openid among them, though a server may accept without
 	BindingMessage string // optional: shown to the user to identify the request
+
+	// RequestedExpiry is requested_expiry, the seconds the request should live, if above 0.
+	RequestedExpiry int
 }
 
 // AuthRequest is the server accepting a backchannel authentication request.
@@ -59,6 +63,9 @@ func (c *Client) Authorize(ctx context.Context, p AuthorizeParams) (AuthRequest,
 	form := url.Values{"login_hint": {p.LoginHint}, "scope": {p.Scope}}
 	if p.BindingMessage != "" {
 		form.Set("binding_message", p.BindingMessage)
+	}
+	if p.RequestedExpiry > 0 {
+		form.Set("requested_expiry", strconv.Itoa(p.RequestedExpiry))
 	}
 	status, body, err := c.post(ctx, c.BackchannelAuthenticationEndpoint, form)
 	if err != nil {

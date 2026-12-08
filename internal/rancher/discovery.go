@@ -1,8 +1,11 @@
 package rancher
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
+	"io"
+	"net/http"
 	"sort"
 	"strings"
 )
@@ -23,6 +26,33 @@ func Discovery(env Env) ([]DiscoveryItem, error) {
 	if err != nil {
 		return nil, err
 	}
+	return parseDiscovery(resp)
+}
+
+// Doer makes HTTP requests: *http.Client is one.
+type Doer interface {
+	Do(*http.Request) (*http.Response, error)
+}
+
+// DiscoveryURL reads a discovery document from its full URL, for an OpenID provider which is not Rancher.
+func DiscoveryURL(ctx context.Context, d Doer, url string) ([]DiscoveryItem, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return nil, err
+	}
+	r, err := d.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = r.Body.Close() }() // nothing to do if closing fails
+	body, err := io.ReadAll(io.LimitReader(r.Body, 8<<20))
+	if err != nil {
+		return nil, err
+	}
+	return parseDiscovery(Response{Status: r.StatusCode, Body: body})
+}
+
+func parseDiscovery(resp Response) ([]DiscoveryItem, error) {
 	var doc map[string]any
 	if resp.Status != 200 || json.Unmarshal(resp.Body, &doc) != nil {
 		return nil, &StatusError{resp.Status, message(resp)}

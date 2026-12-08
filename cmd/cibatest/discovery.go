@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"strings"
 
@@ -17,7 +18,8 @@ type discoveryMsg struct {
 // discoveryTab shows the values of Rancher's OIDC discovery endpoint. It needs no token. The backchannel
 // ones, which say whether CIBA is on, are marked.
 type discoveryTab struct {
-	env rancher.Env
+	env      rancher.Env
+	provider *provider // generic mode: the document is at this URL instead of Rancher's
 
 	items   []rancher.DiscoveryItem
 	loaded  bool
@@ -25,7 +27,15 @@ type discoveryTab struct {
 	err     string
 }
 
-func newDiscoveryTab(c config) *discoveryTab { return &discoveryTab{env: c.Env} }
+func newDiscoveryTab(c config) *discoveryTab { return &discoveryTab{env: c.Env, provider: c.Provider} }
+
+// path is where the document is read from, for the screen.
+func (d *discoveryTab) path() string {
+	if d.provider != nil {
+		return d.provider.DiscoveryURL
+	}
+	return rancher.DiscoveryPath
+}
 
 func (d *discoveryTab) Title() string {
 	if d.loaded {
@@ -43,8 +53,12 @@ func (d *discoveryTab) refresh() tea.Cmd {
 		return nil
 	}
 	d.loading = true
-	env := d.env
+	env, p := d.env, d.provider
 	return func() tea.Msg {
+		if p != nil {
+			items, err := rancher.DiscoveryURL(context.Background(), p.HTTP, p.DiscoveryURL)
+			return discoveryMsg{items, err}
+		}
 		items, err := rancher.Discovery(env)
 		return discoveryMsg{items, err}
 	}
@@ -72,7 +86,7 @@ func (d *discoveryTab) View(width int) string {
 	var b strings.Builder
 	line := func(f string, a ...any) { b.WriteString(clip(fmt.Sprintf(f, a...), width) + "\n") }
 	if !d.loaded && d.err == "" {
-		line("Loading %s…", rancher.DiscoveryPath)
+		line("Loading %s…", d.path())
 	}
 	if d.err != "" {
 		line("\x1b[31m%s\x1b[0m", d.err)
@@ -80,7 +94,7 @@ func (d *discoveryTab) View(width int) string {
 	if len(d.items) == 0 {
 		return b.String()
 	}
-	line("GET %s", rancher.DiscoveryPath)
+	line("GET %s", d.path())
 	line("")
 	keyWidth := 0
 	for _, it := range d.items {

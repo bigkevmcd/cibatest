@@ -1,12 +1,17 @@
 # cibatest
 
-**Rancher-only, Experimental.** This works only with Rancher's OIDC provider with the `oidc-provider` and
-`ciba-authorization` features enabled, and the interfaces it uses and its own are not stable. It is a test tool.
+**Experimental.** It has two modes. The **Rancher mode** works only with Rancher's OIDC provider with the
+`oidc-provider` and `ciba-authorization` features enabled. The **generic OpenID provider mode** makes CIBA requests
+(poll mode) to any OpenID provider which advertises them in its discovery document, Keycloak first, and
+only triggers the request: see [Using it with Keycloak](#using-it-with-keycloak-or-another-openid-provider). The
+interfaces it uses and its own are not stable. It is a test tool.
 
 ![A short screencast of cibatest: making a request, approving it, and listing the clusters with the issued token](cibatest.svg)
 
 One terminal program, `cibatest`, for trying CIBA agent approval against Rancher's OIDC provider. It is a
-stand-in for the Rancher UI approval page, and a CIBA client. It has five tabs.
+stand-in for the Rancher UI approval page, and a CIBA client. In Rancher mode (`--url`) it has five tabs, described
+here. In generic mode (`--discovery-url`) it has two, Request and Discovery, and there is also the command
+`cibatest request`; both are described [below](#using-it-with-keycloak-or-another-openid-provider).
 
 **1 Request** is the agent side. It lists the backchannel requests this tool has made, and `n` makes a new
 one with a form (client ID, client secret, login hint, scopes, binding message): `POST /oidc/bc-authorize`.
@@ -138,6 +143,114 @@ Request tab's form, and `RANCHER_SCOPES` and `RANCHER_LOGIN_HINT` do the same as
 If the Pending list stays empty, the login hint probably doesn't match the token's user: Rancher doesn't say so,
 on purpose, so that nobody can find out which usernames exist.
 
+## Using it with Keycloak (or another OpenID provider)
+
+In generic mode `cibatest` is only the **client that triggers a CIBA request** and tells you when it succeeded.
+It does not approve anything and knows nothing of Rancher: the approval is for whatever your provider has
+configured, for Keycloak a separate approval service such as the sibling project at `../ciba-auth`. It works with
+poll mode only. Everything it uses comes from the provider's discovery document.
+
+### Prerequisites
+
+- CIBA is enabled in the Keycloak realm (the realm's CIBA policy, in **poll** mode) and an authentication channel
+  provider, which is what hands the request to the approval service, is installed and running. Keycloak answers
+  `503 server_error` ("Failed to send authentication request") if it cannot reach it.
+- A **confidential** client (client authentication on) with the **CIBA grant** enabled. A public client is
+  refused, and so is a client without the grant (`invalid_grant`, "Client not allowed OIDC CIBA Grant").
+- A user for the login hint: a Keycloak username or email, enabled.
+- An approval service which answers the request. `cibatest` does not.
+- The URL of the discovery document, `https://keycloak.example.com/realms/demo/.well-known/openid-configuration`
+  (the realm's issuer followed by `/.well-known/openid-configuration`). The endpoints are used exactly as the
+  document advertises them, which for Keycloak are `.../realms/demo/protocol/openid-connect/ext/ciba/auth` and
+  `.../realms/demo/protocol/openid-connect/token`. If Keycloak is behind a tunnel such as ngrok, the document
+  advertises the host it was asked on, so use the tunnel's URL for the document too (and Keycloak's
+  hostname settings must agree, or it advertises its own).
+
+### Commands
+
+Put the secret in a file or the environment, not on the command line, and keep it out of version control:
+
+```sh
+ export CIBA_CLIENT_SECRET=<the client secret>
+```
+
+The screen, with the Request and Discovery tabs:
+
+```sh
+bin/cibatest --discovery-url https://keycloak.example.com/realms/demo/.well-known/openid-configuration \
+  --client-id client-xxxx --login-hint alice
+```
+
+One request without the screen, for scripts and for a plain yes or no:
+
+```sh
+bin/cibatest request --discovery-url https://keycloak.example.com/realms/demo/.well-known/openid-configuration \
+  --client-id client-xxxx --login-hint alice --binding-message Deploy-demo-1
+echo $?
+```
+
+The progress goes to stderr, for example:
+
+```
+reading the discovery document https://keycloak.example.com/realms/demo/.well-known/openid-configuration
+requesting approval from "alice" for scope "openid" as client client-xxxx
+request accepted: expires in 120s, polling every 5s, giving up in 2m10s
+pending, 1m55s left
+approved: an access token was issued (type Bearer, expires in 300s, scope "openid profile", id_token yes, refresh_token yes)
+```
+
+and the last line on stdout is always one of these:
+
+| Last line | Exit code | |
+|---|---|---|
+| `RESULT: APPROVED token_type=Bearer expires_in=300 id_token=yes` | 0 | the token endpoint returned an access token; `id_token=no` if there was none |
+| `RESULT: DENIED` | 1 | the user denied it (`access_denied`) |
+| `RESULT: EXPIRED` | 1 | `expired_token`, or no decision in the request's `expires_in` plus 10 seconds (or `--timeout`) |
+| `RESULT: ERROR <code>: <description>` | 1 | the provider refused: see the errors below. Also `interrupted`, on ctrl+c |
+| `RESULT: ERROR usage: ...` | 2 | bad flags: nothing was sent |
+| `RESULT: ERROR unreachable: ...` | 3 | no discovery document, no connection, a gateway answering for a dead provider, or polls which kept failing |
+
+The `auth_req_id` and the tokens are never printed, not even in part: the token is only said to have been issued.
+A poll which could not be made (the network, a 5xx, an answer which is not JSON) is tried again up to 5 times
+after 1, 2, 4, 8 and 16 seconds, and the progress says so; the request itself is never sent twice. The interval the
+server gives is kept, and `slow_down` adds 5 seconds to it. ctrl+c stops cleanly (exit 1), and the request may then
+still be pending at the provider.
+
+The flags, as for Rancher mode, with `--discovery-url` (or `CIBA_DISCOVERY_URL`) instead of `--url`; giving both is
+an error. The environment names are `CIBA_CLIENT_ID`, `CIBA_CLIENT_SECRET`, `CIBA_LOGIN_HINT` and `CIBA_SCOPES`
+(the `RANCHER_` ones are read too, after them), or `--client-secret-file`. The scopes default to `openid`. Also for
+`request`: `--binding-message`, `--requested-expiry SECONDS` and `--timeout DURATION`. `--insecure` / `-k` skips the
+certificate check, and plain `http` is allowed, each with the warning in red (on the screen) or `warning:` (in the
+progress). `--token` and `--token-file` are for Rancher mode and are refused here.
+
+The screen has two tabs, **Request** and **Discovery** (keys `1` and `2`). The Request tab is the one of Rancher mode,
+with a form for the client, secret, login hint, scopes and binding message, and help under each field for Keycloak.
+When a request is approved it shows the first 15 characters of the access token, its type, lifetime and scope, and
+whether an `id_token` and a `refresh_token` came with it, and then nothing more: there is no Rancher API to ask what
+the token may do. The Discovery tab shows the document at the discovery URL, including its `issuer`.
+
+### Keycloak's rules, and its errors
+
+- **Binding message**: `^[a-zA-Z0-9-._+/!?#]{1,50}$`: 1 to 50 characters, no spaces. Anything else is refused with
+  `invalid_binding_message`. `cibatest` does not check this itself, so the error you see is Keycloak's.
+- **Scope** is required. Keycloak does not insist on `openid`, but without it no `id_token` is issued, so use it.
+- **`user_code`** is refused by Keycloak ("User code not supported"), so there is no flag for it.
+
+| Error | What it means |
+|---|---|
+| `invalid_request: invalid_user` | Keycloak has no enabled user for the login hint (a username or email), or the user is locked by brute force protection |
+| `invalid_binding_message` | the binding message is not 1 to 50 characters from the set above |
+| `invalid_client` (401) | the client ID or secret is wrong, or the client is public or bearer-only (CIBA needs a confidential client) |
+| `unauthorized_client` | the client is public, at the token endpoint: CIBA needs a confidential client |
+| `invalid_grant` ("Client not allowed OIDC CIBA Grant") | the CIBA grant is not enabled for the client |
+| `invalid_scope` | a scope is not one the client may ask for |
+| `server_error` (503) | Keycloak could not hand the request to the approval service |
+| `access_denied` | the user denied the request (`RESULT: DENIED`) |
+| `expired_token` | nobody approved in time (`RESULT: EXPIRED`) |
+
+This was written from Keycloak's source and tested against a fake provider which behaves like it. It has not been
+run against a real Keycloak.
+
 ## Build and run
 
 ```bash
@@ -155,13 +268,14 @@ Needs Go 1.26.4 or later (the `go` line of `go.mod`).
 
 | Flag | |
 |---|---|
-| `--url`, `RANCHER_URL` | Rancher's URL (required) |
+| `--url`, `RANCHER_URL` | Rancher's URL (required in Rancher mode) |
+| `--discovery-url`, `CIBA_DISCOVERY_URL` | generic mode instead: the URL of an OpenID provider's discovery document; see [Using it with Keycloak](#using-it-with-keycloak-or-another-openid-provider). Not with `--url` |
 | `--insecure`, `-k` | do not check Rancher's certificate, for test clusters; the screen then says so in red |
 | `--token-file`, `RANCHER_TOKEN`, `--token` | Rancher login token, for the Pending and Clients tabs. Prefer the file or the environment: a flag shows in process lists |
-| `--client-id`, `RANCHER_CLIENT_ID` | prefills the client ID in the Request tab |
+| `--client-id`, `RANCHER_CLIENT_ID` (`CIBA_CLIENT_ID`) | prefills the client ID in the Request tab |
 | `--scopes`, `RANCHER_SCOPES` | prefills the scopes, instead of the example `read-pods` (edit it in the form) |
 | `--client-secret-file`, `RANCHER_CLIENT_SECRET` | prefills the client secret (masked in the form) |
-| `--login-hint`, `RANCHER_LOGIN_HINT` | prefills who approval is asked from: a Rancher username or user ID |
+| `--login-hint`, `RANCHER_LOGIN_HINT` (`CIBA_LOGIN_HINT`) | prefills who approval is asked from: a Rancher username or user ID |
 
 **Clients** lists the OIDC clients (`GET /v1/management.cattle.io.oidcclients`, then the Kubernetes-style path)
 and shows the one selected: client ID, token lifetimes, redirect URIs, secrets (name, last five characters,
@@ -213,7 +327,7 @@ response of a login API call. It is as powerful as your session, so keep it out 
 
 | Key | |
 |---|---|
-| `tab`, `shift+tab`, `1`-`5` | switch tab |
+| `tab`, `shift+tab`, `1`-`5` | switch tab (`1`-`2` in generic mode) |
 | `q`, `ctrl+c` | quit (only `ctrl+c` while typing in a field or at a confirmation, where `q` is not quit) |
 | Request, form | `↑/↓` field, `enter` edit, `enter` again moves on (last field sends), `s` send, `esc` stop typing, `esc` again to the list |
 | Request, list | `↑/↓` select, `n` new request, `x` remove |
@@ -223,7 +337,8 @@ response of a login API call. It is as powerful as your session, so keep it out 
 
 - Requests are kept only in memory, so they are lost on quit; a request being polled is not resumed.
 - The cluster list is a quick check of what the token may do, not a client for the API.
-- Rancher only: the endpoints (`/oidc/ciba/requests` and others) are Rancher's own and may change.
+- The Pending, Clients and Tokens tabs and the cluster list are Rancher only: the endpoints (`/oidc/ciba/requests`
+  and others) are Rancher's own and may change. Generic mode does not approve anything.
 - Rendering was not checked in a real terminal; the tests exercise the models, not the screen.
 
 ## Using the CIBA client package
@@ -235,11 +350,11 @@ mode only (see its package documentation for what is not supported).
 
 ```go
 c := &ciba.Client{
-	BackchannelAuthenticationEndpoint: "https://rancher.example.com/oidc/bc-authorize", // or ciba.Discover
+	BackchannelAuthenticationEndpoint: "https://rancher.example.com/oidc/bc-authorize", // or ciba.Discover(ctx, nil, issuer), or ciba.DiscoverURL(ctx, nil, documentURL)
 	TokenEndpoint:                     "https://rancher.example.com/oidc/token",
 	ClientID: "client-abc", ClientSecret: secret,
 }
-auth, err := c.Authorize(ctx, ciba.AuthorizeParams{LoginHint: "admin", Scope: "read-pods", BindingMessage: "List the pods"})
+auth, err := c.Authorize(ctx, ciba.AuthorizeParams{LoginHint: "admin", Scope: "read-pods", BindingMessage: "List the pods"}) // RequestedExpiry: 90 asks for a lifetime
 if err != nil { /* a *ciba.Error has the OAuth Code and Description */ }
 for interval := time.Duration(auth.Interval) * time.Second; ; time.Sleep(interval) {
 	p, err := c.PollToken(ctx, auth.ID)
@@ -266,11 +381,12 @@ replace github.com/bigkevmcd/cibatest/ciba => /path/to/cibatest/ciba
 ## Layout and tests
 
 ```
-cmd/cibatest/                  main.go (flags), app.go (tabs, keys, shared messages), request.go, pending.go, clients.go, discovery.go, tokens.go
+cmd/cibatest/                  main.go (flags, modes), command.go (`cibatest request`), provider.go (generic mode), app.go (tabs, keys, shared messages), request.go, pending.go, clients.go, discovery.go, tokens.go
 ciba/                          its own module (go.mod): a standard-library-only CIBA client (see above)
 internal/rancher/              HTTP client (Env), approvals, OIDC clients, discovery, ext tokens, cluster list;
                                adapts Env to the ciba package
 internal/rancher/ranchertest/  a fake Rancher for the tests
+internal/oidctest/             a fake Keycloak-like OpenID provider (httptest) for the tests
 ```
 
 `ciba/` is a module of its own, so `./...` from the root does not include it. The root module `require`s it, with

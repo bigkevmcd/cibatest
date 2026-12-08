@@ -100,3 +100,5 @@ func lacks(t *testing.T, view string, unwanted ...string) {
 }
 
 func rancherClient(id, secret string) rancher.Client { return rancher.Client{ID: id, Secret: secret} }
+
+func tea0Size() tea.WindowSizeMsg { return tea.WindowSizeMsg{Width: 120, Height: 30} }
